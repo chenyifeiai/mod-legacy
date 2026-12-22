@@ -43,6 +43,7 @@
 #include "Legacy.h"
 #include "AreaDefines.h"
 #include "Bag.h"
+#include "SpellHistory.h"
 #include "Chat.h"
 #include "Containers.h"
 #include "Creature.h"
@@ -650,16 +651,24 @@ namespace
     // infinite cooldown a potion has until combat ends is left alone.
     void ShortenCooldowns(Player* player, std::vector<uint32> const& spells, uint32 cut, uint32 floor)
     {
-        uint32 now = GameTime::GetGameTimeMS().count();
-        SpellCooldowns& cooldowns = player->GetSpellCooldownMap();
+        SpellHistory* history = player->GetSpellHistory();
+        auto const now = GameTime::GetSystemTime();
+        auto const floorDur = std::chrono::milliseconds(floor);
+        auto const infCutoff = SpellHistory::InfinityCooldownDelay / 2;
         for (uint32 spellId : spells)
         {
+            auto const& cooldowns = history->GetSpellCooldowns();
             auto itr = cooldowns.find(spellId);
-            if (itr == cooldowns.end() || itr->second.end <= now + floor || itr->second.end >= now + infinityCooldownDelayCheck)
+            if (itr == cooldowns.end() || itr->second.OnHold)
                 continue;
-            uint32 take = std::min(cut, itr->second.end - now - floor);
-            itr->second.end -= take;
-            itr->second.maxduration -= std::min(take, itr->second.maxduration);
+            if (itr->second.CooldownEnd <= now + floorDur || itr->second.CooldownEnd >= now + infCutoff)
+                continue;
+            uint32 rem = uint32(std::chrono::duration_cast<std::chrono::milliseconds>(itr->second.CooldownEnd - now).count());
+            if (rem <= floor)
+                continue;
+            uint32 take = std::min(cut, rem - floor);
+            if (take > 0)
+                history->ModifyCooldown(spellId, -int32(take));
         }
     }
 
@@ -668,14 +677,15 @@ namespace
     // none.
     void SyncCooldowns(Player* player, std::vector<uint32> const& spells)
     {
-        uint32 now = GameTime::GetGameTimeMS().count();
-        SpellCooldowns const& cooldowns = player->GetSpellCooldownMap();
+        SpellHistory const* history = player->GetSpellHistory();
+        auto const now = GameTime::GetSystemTime();
+        auto const& cooldowns = history->GetSpellCooldowns();
         PacketCooldowns left;
         for (uint32 spellId : spells)
         {
             auto itr = cooldowns.find(spellId);
-            if (itr != cooldowns.end() && itr->second.end > now)
-                left[spellId] = itr->second.end - now;
+            if (itr != cooldowns.end() && itr->second.CooldownEnd > now)
+                left[spellId] = uint32(std::chrono::duration_cast<std::chrono::milliseconds>(itr->second.CooldownEnd - now).count());
             else
                 player->SendClearCooldown(spellId, player);
         }
@@ -706,15 +716,21 @@ namespace
             return;
         // SMSG_MODIFY_COOLDOWN, which also moves the category cooldown the client started from
         // its item cache on SMSG_COOLDOWN_EVENT.
-        uint32 now = GameTime::GetGameTimeMS().count();
-        SpellCooldowns const& cooldowns = player->GetSpellCooldownMap();
+        SpellHistory* history = player->GetSpellHistory();
+        auto const now = GameTime::GetSystemTime();
+        auto const infCutoff = SpellHistory::InfinityCooldownDelay / 2;
         for (uint32 cooled : CooldownSpells(player, info, itemId))
         {
+            auto const& cooldowns = history->GetSpellCooldowns();
             auto itr = cooldowns.find(cooled);
-            if (itr == cooldowns.end() || itr->second.end <= now || itr->second.end >= now + infinityCooldownDelayCheck)
+            if (itr == cooldowns.end() || itr->second.OnHold)
                 continue;
-            uint32 take = std::min<uint32>(seconds * IN_MILLISECONDS, itr->second.end - now);
-            player->ModifySpellCooldown(cooled, -int32(take));
+            if (itr->second.CooldownEnd <= now || itr->second.CooldownEnd >= now + infCutoff)
+                continue;
+            uint32 rem = uint32(std::chrono::duration_cast<std::chrono::milliseconds>(itr->second.CooldownEnd - now).count());
+            uint32 take = std::min<uint32>(seconds * IN_MILLISECONDS, rem);
+            if (take > 0)
+                history->ModifyCooldown(cooled, -int32(take));
         }
     }
 
@@ -1764,7 +1780,7 @@ public:
                 return true;
             banker->ReplaceAllNpcFlags(UNIT_NPC_FLAG_BANKER);
             banker->SetFacingToObject(player);
-            player->AddSpellCooldown(SPELL_PERSONAL_BANKING, 0, PERSONAL_BANKING_COOLDOWN_MS);
+            player->GetSpellHistory()->AddCooldown(SPELL_PERSONAL_BANKING, 0, std::chrono::milliseconds(PERSONAL_BANKING_COOLDOWN_MS));
             player->GetSession()->SendShowBank(banker->GetGUID());
         }
         else if (action == LEGACY_ACTION_SECOND_HOME && Rank(player, PERK_SECOND_HOME))
@@ -1778,10 +1794,7 @@ private:
 
     static uint32 BankCooldownLeft(Player* player)
     {
-        SpellCooldowns const& cooldowns = player->GetSpellCooldownMap();
-        auto itr = cooldowns.find(SPELL_PERSONAL_BANKING);
-        uint32 now = GameTime::GetGameTimeMS().count();
-        return itr != cooldowns.end() && itr->second.end > now ? itr->second.end - now : 0;
+        return player->GetSpellHistory()->GetRemainingCooldown(SPELL_PERSONAL_BANKING);
     }
 };
 
